@@ -71,6 +71,13 @@ class TradingScheduler:
         # for the day. Recounted from the journal at pre-market so restarts
         # can't reset it.
         self._max_daily_entries = sched_config.get("max_daily_entries", 0)
+        # Per-date override, e.g. {"2026-11-30": 1} — one-off days (late start,
+        # low conviction) without changing the normal day budget.
+        day_overrides = sched_config.get("max_daily_entries_overrides") or {}
+        today_key = datetime.now().date().isoformat()
+        self._day_budget_overridden = today_key in day_overrides
+        if self._day_budget_overridden:
+            self._max_daily_entries = int(day_overrides[today_key])
         self._daily_entries = 0
         self._min_expected_profit_pct = sched_config.get("min_expected_profit_pct", 0.5)
         self._max_open_positions = config.get("risk", {}).get("max_open_positions", 3)
@@ -101,7 +108,17 @@ class TradingScheduler:
         )
         self._bullish_require_regime_up = sched_config.get("bullish_require_regime_up", True)
         self._bullish_buy_only = sched_config.get("bullish_buy_only", True)
+        # When index data is missing we cannot verify the day is bullish.
+        # Fail CLOSED by default: trading blind defeats the whole filter.
+        self._bullish_fail_closed = sched_config.get("bullish_fail_closed", True)
         self._last_bull_gate: bool | None = None
+
+        # No-entries-before cutoff: block new entries until this time each day
+        # (exits still run). Avoids opening-volatility whipsaws where Nifty
+        # looks bullish at 09:15 but reverses bearish by 09:30.
+        self._no_entries_before = self._parse_time(
+            sched_config.get("no_entries_before", "00:00")
+        )
 
         # Position trading controls
         self._square_off_at_pre_close = sched_config.get("square_off_at_pre_close", True)
@@ -422,6 +439,12 @@ class TradingScheduler:
             day_chg = (current - prev_close) / prev_close * 100
             return day_chg >= self._bullish_day_min_change_pct, day_chg
         except (TypeError, ValueError, IndexError, KeyError, AttributeError) as e:
+            if self._bullish_fail_closed:
+                logger.error(
+                    "Bullish-day check: no usable index data for %s (%s) — FAIL-CLOSED (entries blocked)",
+                    index_symbol, e,
+                )
+                return False, 0.0
             logger.warning(
                 "Bullish-day check: no usable index data for %s (%s) — fail-open (entries allowed)",
                 index_symbol, e,
@@ -446,8 +469,9 @@ class TradingScheduler:
         )
         if self._max_daily_entries > 0:
             logger.info(
-                "Day entry budget: %d/%d fills used",
+                "Day entry budget: %d/%d fills used%s",
                 self._daily_entries, self._max_daily_entries,
+                " (date override)" if self._day_budget_overridden else "",
             )
         if self._reset_daily_state_on_new_day:
             system.drawdown_monitor.reset_daily_state()
@@ -487,8 +511,17 @@ class TradingScheduler:
                     logger.info("Movers pre-load: +%d symbols for daily data", len(extra))
                 except Exception:
                     logger.warning("Movers pre-load failed — static pool only", exc_info=True)
-            logger.info("Loading daily data for %d candidates...", len(candidates))
-            system.market_data_engine.load_daily_data(candidates)
+            # Include index symbols: the bullish-day gate needs ^NSEI D1 data
+            # (previous close), and D1 is only ever loaded here.
+            index_symbols_for_daily = self.config.get("selection", {}).get(
+                "index_symbols", ["^NSEI"]
+            )
+            daily_symbols = list(dict.fromkeys(candidates + list(index_symbols_for_daily)))
+            logger.info(
+                "Loading daily data for %d symbols (%d candidates + %d index)...",
+                len(daily_symbols), len(candidates), len(index_symbols_for_daily),
+            )
+            system.market_data_engine.load_daily_data(daily_symbols)
 
             # Build watchlist
             system.stock_selector.build_watchlist()
@@ -634,6 +667,18 @@ class TradingScheduler:
         if now.time() < self._market_open:
             logger.debug("Pre-open: skipping signal processing (market opens at %s)", self._market_open)
             return
+
+        # No-entries-before cutoff: block new entries until this time each day
+        # (exits still run). Avoids opening-volatility whipsaws where Nifty
+        # looks bullish at 09:15 but reverses bearish by 09:30.
+        if self._no_entries_before and self._no_entries_before > time(0, 0) and now.time() < self._no_entries_before:
+            if not getattr(self, "_no_entries_logged", False):
+                logger.info(
+                    "No-entries-before cutoff active: entries blocked until %s (exits still run)",
+                    self._no_entries_before.strftime("%H:%M"),
+                )
+                self._no_entries_logged = True
+            signals = []  # entries done for now; exits below still run
 
         # Timed slot release: before gate time, max early_max_positions FILLS
         # total (a fill that closes in seconds does NOT free room for another).
