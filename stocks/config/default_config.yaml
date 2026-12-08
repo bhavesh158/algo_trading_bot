@@ -32,7 +32,7 @@ schedule:
   pre_market_start: "08:45"
   market_open: "09:15"
   market_close: "15:30"
-  pre_close_start: "15:07"  # 2026-09-10: back to 15:07 — 15:10 exits ALL rejected (Angel intraday block already live)
+  pre_close_start: "15:25"  # 2026-12-08: SEBI CAS effective Dec 7 — continuous trading runs to 15:30, CAS auction 15:30-15:40; square off before CAS begins (was 15:07 when Angel blocked orders at 15:10)
   post_market_end: "16:00"
   # NSE public holidays (ISO dates) when the market is closed. Weekends are
   # handled automatically. Update as needed for the current year.

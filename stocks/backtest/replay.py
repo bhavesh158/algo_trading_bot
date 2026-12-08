@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 SESSION_OPEN = time(9, 15)
 SESSION_CLOSE = time(15, 30)
-SQUARE_OFF = time(15, 7)          # mirrors live pre_close_start
+SQUARE_OFF = time(15, 25)          # mirrors live pre_close_start (SEBI CAS: continuous trading to 15:30, auction 15:30-15:40)
 WARMUP_DAYS = 2                   # let rolling indicators stabilize
 
 
